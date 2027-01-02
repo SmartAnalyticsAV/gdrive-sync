@@ -112,12 +112,15 @@ OAuth-клиент (`client_secret.json`) на всех машинах не об
 Обёртка [scripts/sync-cron.sh](scripts/sync-cron.sh) фиксирует PATH и cwd и пишет
 лог в `.gdrive-sync/cron.log`; запускает `sync --non-interactive`.
 
-Установить ежедневный запуск в 12:00 (в своём Терминале — из песочницы crontab не
-меняется):
+cron не догоняет запуск, пропущенный из-за сна или выключения компьютера. Поэтому он
+вызывает обёртку каждые 10 минут, а `sync --daily 12:00` сам решает, пора ли: копия делается
+раз в день после 12:00, а пропущенная – после пробуждения или включения. Не удалась –
+следующая попытка через 30 минут, не больше пяти на день. Итог последней – в
+`.gdrive-sync/last_run.json`. Второй одновременный запуск не начнётся.
 
 ```bash
 ( crontab -l 2>/dev/null; \
-  echo '0 12 * * * /Users/andrey/Work/Python/gdrive-sync/scripts/sync-cron.sh' ) | crontab -
+  echo '*/10 * * * * /Users/andrey/Work/Python/gdrive-sync/scripts/sync-cron.sh' ) | crontab -
 crontab -l   # проверить
 ```
 

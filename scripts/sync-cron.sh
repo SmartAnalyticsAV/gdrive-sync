@@ -16,6 +16,8 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 # корень проекта = папка на уровень выше этого скрипта
 cd "$(dirname "$0")/.." || exit 1
 
+# cron вызывает скрипт каждые 10 минут, а копия делается раз в день после 12:00:
+# так запуск, пропущенный из-за сна или выключения, догоняется. Час – в --daily.
+# caffeinate не даёт компьютеру уснуть посреди копии.
 LOG=".gdrive-sync/cron.log"
-echo "===== $(date '+%Y-%m-%d %H:%M:%S') gdrive-sync sync =====" >> "$LOG"
-uv run gdrive-sync sync --non-interactive >> "$LOG" 2>&1
+caffeinate -is uv run gdrive-sync sync --non-interactive --daily 12:00 >> "$LOG" 2>&1

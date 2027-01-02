@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import NoReturn, Optional
 
 import typer
 
 from . import __version__, auth, config
 from .drive import DriveClient
+from .due import RunLog, is_due, last_slot, run_lock
 from .manifest import Manifest
-from .sync import run_sync
+from .sync import SyncStats, run_sync
 
 app = typer.Typer(
     help="Одностороннее зеркало локальных папок в Google Drive.",
@@ -29,9 +31,18 @@ def _setup_logging(verbose: bool) -> None:
     )
 
 
-def _fail(message: str) -> None:
+def _fail(message: str) -> NoReturn:
     typer.secho(message, fg=typer.colors.RED, err=True)
     raise typer.Exit(code=1)
+
+
+def _check_time(value: Optional[str]) -> Optional[str]:
+    if value is not None:
+        try:
+            last_slot(datetime.now(), value)
+        except ValueError:
+            raise typer.BadParameter("нужно время в виде ЧЧ:ММ, например 12:00") from None
+    return value
 
 
 @app.command("auth")
@@ -60,25 +71,60 @@ def sync(
         "--non-interactive",
         help="Не открывать браузер (для cron): только молчаливое обновление токена.",
     ),
+    daily: Optional[str] = typer.Option(
+        None,
+        "--daily",
+        metavar="ЧЧ:ММ",
+        callback=_check_time,
+        help="Раз в день после этого часа. Вызывать часто (cron каждые 10 минут): "
+        "если копия уже есть или ещё рано, команда молча завершается.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Подробный лог."),
 ) -> None:
     """Синхронизировать локальные папки на Google Drive."""
     _setup_logging(verbose)
 
-    try:
-        cfg = config.load_config(config_path)
-    except config.ConfigError as exc:
-        _fail(f"Конфиг: {exc}")
-
     if dry_run:
         # dry-run работает офлайн по манифесту — Drive не трогаем.
+        cfg = _load_config(config_path)
         with Manifest(config.manifest_path()) as manifest:
             stats = run_sync(cfg, drive=None, manifest=manifest, dry_run=True)  # type: ignore[arg-type]
         _print_stats(stats, dry_run=True)
         return
 
+    state_path = config.app_home() / "last_run.json"
+    if daily and not is_due(datetime.now(), daily, RunLog.load(state_path)):
+        return
+
+    with run_lock(config.app_home() / "run.lock") as free:
+        if not free:
+            if daily:
+                return
+            _fail("Копирование уже идёт в другом процессе.")
+        if not daily:
+            _sync(config_path, interactive=not non_interactive)
+            return
+        # Попытка записывается до работы: сорвётся – следующая будет не сразу.
+        state = RunLog.load(state_path)
+        state.start(datetime.now(), daily)
+        state.save(state_path)
+        typer.echo(f"===== {datetime.now():%Y-%m-%d %H:%M:%S} gdrive-sync sync =====")
+        if _sync(config_path, interactive=not non_interactive).errors == 0:
+            state.success()
+            state.save(state_path)
+
+
+def _load_config(path: Path) -> config.Config:
     try:
-        creds = auth.get_credentials(interactive=not non_interactive)
+        return config.load_config(path)
+    except config.ConfigError as exc:
+        _fail(f"Конфиг: {exc}")
+
+
+def _sync(config_path: Path, *, interactive: bool) -> SyncStats:
+    cfg = _load_config(config_path)
+    try:
+        creds = auth.get_credentials(interactive=interactive)
     except auth.AuthError as exc:
         _fail(str(exc))
 
@@ -86,6 +132,7 @@ def sync(
     with Manifest(config.manifest_path()) as manifest:
         stats = run_sync(cfg, drive=drive, manifest=manifest, dry_run=False)
     _print_stats(stats, dry_run=False)
+    return stats
 
 
 @app.command()

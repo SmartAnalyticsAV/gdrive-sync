@@ -23,6 +23,8 @@ from google.auth.exceptions import TransportError
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
+from .hashing import md5_file
+
 FOLDER_MIME = "application/vnd.google-apps.folder"
 RESUMABLE_THRESHOLD = 5 * 1024 * 1024  # 5 MiB
 _FIELDS = "id, name, md5Checksum, size, modifiedTime"
@@ -134,6 +136,19 @@ def _escape_query(value: str) -> str:
 class DriveClient:
     def __init__(self, service: Any) -> None:
         self._svc = service
+        self._ids: list[str] = []
+
+    def _new_id(self) -> str:
+        """Номер для нового файла или папки, выданный Drive заранее.
+
+        При обрыве связи httplib2 сам повторяет запрос, в том числе на создание файла. Имя в
+        Drive не уникально, поэтому повтор создал бы второй такой же файл. С номером Drive
+        отвечает на повтор 409 «уже есть».
+        """
+        if not self._ids:
+            request = self._svc.files().generateIds(count=100, space="drive")
+            self._ids = _with_retry(request.execute)["ids"]
+        return self._ids.pop()
 
     def _find_child(
         self, name: str, parent_id: str, *, folders_only: bool
@@ -170,11 +185,14 @@ class DriveClient:
         if existing is not None:
             return existing.id, False
 
-        meta = {"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]}
-        created = _with_retry(
-            lambda: self._svc.files().create(body=meta, fields="id").execute()
-        )
-        return created["id"], True
+        folder_id = self._new_id()
+        meta = {"id": folder_id, "name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]}
+        try:
+            _with_retry(lambda: self._svc.files().create(body=meta, fields="id").execute())
+        except HttpError as exc:
+            if exc.resp.status != 409:
+                raise
+        return folder_id, True
 
     def find_file(self, name: str, parent_id: str) -> DriveFile | None:
         """Найти НЕ-папку с таким именем под родителем (или None)."""
@@ -188,7 +206,9 @@ class DriveClient:
         size = Path(local_path).stat().st_size
         resumable = size >= RESUMABLE_THRESHOLD
         media = MediaFileUpload(local_path, resumable=resumable)
+        file_id = self._new_id()
         meta = {
+            "id": file_id,
             "name": name,
             "parents": [parent_id],
             "modifiedTime": _rfc3339(mtime),
@@ -196,9 +216,19 @@ class DriveClient:
         request = self._svc.files().create(
             body=meta, media_body=media, fields=_FIELDS
         )
-        created = (
-            _upload_in_chunks(request) if resumable else _with_retry(request.execute)
-        )
+        try:
+            created = (
+                _upload_in_chunks(request) if resumable else _with_retry(request.execute)
+            )
+        except HttpError as exc:
+            if exc.resp.status != 409:
+                raise
+            # Файл принят с прошлой попытки, потерялся только ответ.
+            stored = self._svc.files().get(fileId=file_id, fields=_FIELDS)
+            result = DriveFile.from_api(_with_retry(stored.execute))
+            if result.md5 != md5_file(local_path):  # файл изменился между попытками
+                result = self.update_file(file_id, local_path, mtime)
+            return result
         return DriveFile.from_api(created)
 
     def update_file(
